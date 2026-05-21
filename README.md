@@ -1,4 +1,4 @@
-# Eye Tracking Heatmap
+# Eye Tracking
 
 A real-time webcam-based gaze tracking heatmap generation tool built with Python.
 
