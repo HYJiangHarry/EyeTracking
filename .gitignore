@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+*.egg-info/
+
+# Virtual environments
+venv/
+env/
+.venv/
+.conda/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project outputs (generated at runtime)
+outputs/*.csv
+outputs/*.json
+outputs/*.png
+!outputs/.gitkeep
+
+# Random artifacts
+train_step_*.png
+*.log
+
+# Credentials
+.env
+*.key
+*.pem
