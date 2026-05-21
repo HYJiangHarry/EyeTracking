@@ -1,45 +1,44 @@
 # Eye Tracking Heatmap
 
-基于 Python + Webcam 的实时眼动追踪热力图生成工具。
+A real-time webcam-based gaze tracking heatmap generation tool built with Python.
 
-## 项目概述
+## Overview
 
-该项目使用普通 webcam 实时捕捉用户的面部和眼部特征，估计用户的视线位置，并将 gaze points 映射到加载的图像上。观看结束后，生成眼动热力图用于后续分析。
+This project uses a standard webcam to capture the user's facial and eye features in real time, estimate gaze position, and map gaze points to a loaded image. After viewing is complete, it generates a gaze heatmap for further analysis.
 
-**定位**: 研究原型 / 教学演示工具
+**Positioning**: Research prototype / teaching demo tool
 
-## 功能特性
+## Features
 
-- 实时 webcam 视频捕获
-- MediaPipe 人脸/眼部关键点检测
-- 基于几何算法的视线估计
-- 5点/9点可选校准系统
-- 实时 gaze 可视化
-- 录制 Start/Stop 控制
-- CSV/JSON 数据保存
-- Gaussian 平滑热力图生成
-- 热力图叠加、散点图输出
+- Real-time webcam video capture
+- MediaPipe face/eye landmark detection
+- Geometric algorithm-based gaze estimation
+- Optional 5-point/9-point calibration system
+- Real-time gaze visualization
+- Start/Stop recording control
+- CSV/JSON data export
+- Gaussian-smoothed heatmap generation
+- Heatmap overlay and scatter plot output
 
-## 项目结构
+## Project Structure
 
 ```
-eye_tracking/
-├── main.py                     # 主程序入口 (PyQt5 GUI)
-├── config.py                   # 配置文件
-├── requirements.txt            # 依赖
-├── README.md                   # 文档
+├── main.py                     # Main entry point (PyQt5 GUI)
+├── config.py                   # Configuration file
+├── requirements.txt            # Dependencies
+├── README.md                   # Documentation
 ├── eye_tracking/
 │   ├── __init__.py
-│   ├── camera.py               # 摄像头捕获
-│   ├── detector.py            # MediaPipe 检测
-│   ├── gaze_estimator.py       # 视线估计 (可替换)
-│   ├── calibration.py          # 校准系统
-│   ├── data_logger.py          # 数据记录
-│   └── heatmap_generator.py    # 热力图生成
-└── outputs/                    # 输出目录
+│   ├── camera.py               # Webcam capture
+│   ├── detector.py             # MediaPipe detection
+│   ├── gaze_estimator.py       # Gaze estimation (replaceable)
+│   ├── calibration.py          # Calibration system
+│   ├── data_logger.py          # Data logging
+│   └── heatmap_generator.py    # Heatmap generation
+└── outputs/                    # Output directory
 ```
 
-## 环境要求
+## Requirements
 
 - Python 3.8+
 - OpenCV
@@ -48,107 +47,107 @@ eye_tracking/
 - PyQt5
 - Pillow
 
-## 安装
+## Installation
 
 ```bash
 pip install -r requirements.txt
 ```
 
-## 使用方法
+## Usage
 
-### 1. 运行程序
+### 1. Run the Program
 
 ```bash
 python main.py
 ```
 
-### 2. 基本流程
+### 2. Basic Workflow
 
-1. **加载图像**: 点击 "Load Image" 按钮，选择要展示的图像
-2. **校准**: 选择校准类型 (5点/9点)，点击 "Start Calibration"，按指示注视各点
-3. **录制**: 点击 "Start Recording" 开始追踪，点击 "Stop Recording" 停止
-4. **生成热力图**: 点击 "Generate Heatmap" 生成并保存结果
+1. **Load Image**: Click the "Load Image" button to select the target image
+2. **Calibration**: Select calibration type (5-point/9-point), click "Start Calibration", and gaze at each point as instructed
+3. **Recording**: Click "Start Recording" to begin tracking, click "Stop Recording" to stop
+4. **Generate Heatmap**: Click "Generate Heatmap" to generate and save results
 
-### 3. 输出文件
+### 3. Output Files
 
-程序会在 `outputs/` 目录生成以下文件:
+The program generates the following files in the `outputs/` directory:
 
-| 文件 | 说明 |
-|------|------|
-| `gaze_data_*.csv` | 原始 gaze 数据 |
-| `gaze_data_*.json` | 元数据 + gaze 数据 |
-| `heatmap_*.png` | 纯热力图 |
-| `overlay_*.png` | 热力图叠加图 |
-| `scatter_*.png` | 散点图 |
-| `original_*.png` | 原始图像 |
+| File | Description |
+|------|-------------|
+| `gaze_data_*.csv` | Raw gaze data |
+| `gaze_data_*.json` | Metadata + gaze data |
+| `heatmap_*.png` | Pure heatmap |
+| `overlay_*.png` | Heatmap overlay |
+| `scatter_*.png` | Scatter plot |
+| `original_*.png` | Original image |
 
-## 模块说明
+## Module Description
 
 ### Camera (`camera.py`)
-- Webcam 视频捕获
-- 支持多摄像头选择
+- Webcam video capture
+- Supports multiple camera selection
 
 ### Detector (`detector.py`)
-- MediaPipe Face Mesh 集成
-- 人脸/眼部关键点检测
-- Eye Aspect Ratio (EAR) 计算
+- MediaPipe Face Mesh integration
+- Face/eye landmark detection
+- Eye Aspect Ratio (EAR) calculation
 
 ### Gaze Estimator (`gaze_estimator.py`)
-- 基于虹膜位置的视线估计
-- 保留抽象接口，可替换为 ML 模型
+- Iris position-based gaze estimation
+- Preserves abstract interface for ML model replacement
 
 ### Calibration (`calibration.py`)
-- 5点/9点校准
-- 采集 gaze 样本
-- 计算 Homography 变换矩阵
+- 5-point/9-point calibration
+- Gaze sample collection
+- Homography transformation matrix calculation
 
 ### Data Logger (`data_logger.py`)
-- 记录 gaze 数据
-- 保存 CSV/JSON 格式
+- Gaze data recording
+- CSV/JSON format export
 
 ### Heatmap Generator (`heatmap_generator.py`)
-- Gaussian 平滑热力图
-- 图像叠加
-- 散点图生成
+- Gaussian-smoothed heatmap
+- Image overlay
+- Scatter plot generation
 
-## 项目限制
+## Limitations
 
-1. **精度有限**: 普通 webcam 分辨率和视角受限，视线估计精度约 ±50-100 像素
-2. **光照敏感**: 需要均匀光照，避免逆光
-3. **头部稳定性**: 头部移动会影响检测稳定性
-4. **单用户**: 当前版本仅支持单人追踪
-5. **不适用于**: 不适合高精度研究或临床应用
+1. **Limited Precision**: Standard webcam resolution and field of view limit gaze estimation accuracy to approximately ±50-100 pixels
+2. **Light Sensitive**: Requires uniform lighting, avoid backlighting
+3. **Head Stability**: Head movement affects detection stability
+4. **Single User**: Current version only supports single-person tracking
+5. **Not Suitable For**: High-precision research or clinical applications
 
-## 扩展接口
+## Extension Interface
 
-项目已预留接口，方便替换为更高精度的 gaze estimation 方法:
+The project provides an interface for replacing with higher precision gaze estimation methods:
 
 ```python
-# 在 gaze_estimator.py 中替换估计器
+# Replace estimator in gaze_estimator.py
 class MyGazeEstimator(GazeEstimatorBase):
     def estimate(self, eye_landmarks):
-        # 实现自定义估计方法
+        # Implement custom estimation method
         pass
 
-# 在 main.py 中使用
+# Use in main.py
 self.gaze_estimator = GazeEstimator(estimator_type='custom')
 ```
 
-## 常见问题
+## FAQ
 
-**Q: 校准失败怎么办?**
-A: 确保在良好光照下进行校准，校准过程中保持头部稳定。
+**Q: What if calibration fails?**
+A: Ensure good lighting conditions and keep your head stable during calibration.
 
-**Q: 检测不到人脸?**
-A: 检查光线是否充足，确保面部在摄像头画面中心。
+**Q: Face not detected?**
+A: Check if lighting is sufficient and ensure your face is centered in the camera frame.
 
-**Q: 热力图不准确?**
-A: 尝试重新校准，或在更稳定的环境下进行录制。
+**Q: Heatmap is inaccurate?**
+A: Try recalibrating or recording in a more stable environment.
 
 ## License
 
 MIT License
 
-## 贡献
+## Contributing
 
-欢迎提交 Issue 和 Pull Request！
+Issues and Pull Requests are welcome!
