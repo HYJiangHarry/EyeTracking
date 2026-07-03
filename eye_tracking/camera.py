@@ -10,6 +10,7 @@ import numpy as np
 import threading
 import time
 import logging
+import platform
 from typing import Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -19,7 +20,8 @@ class Camera:
     """Threaded webcam capture handler with buffer management."""
 
     def __init__(self, camera_index: int = 0, width: int = 1280, height: int = 720,
-                 buffer_size: int = 64, target_fps: int = 30):
+                 buffer_size: int = 64, target_fps: int = 30,
+                 backend: str = 'auto', mirror: bool = False):
         """
         Initialize camera.
 
@@ -35,6 +37,9 @@ class Camera:
         self.height = height
         self.target_fps = target_fps
         self._buffer_size = buffer_size
+        self.backend = backend
+        self.mirror = mirror
+        self.backend_used = 'default'
 
         self.cap: Optional[cv2.VideoCapture] = None
         self.is_opened = False
@@ -62,7 +67,7 @@ class Camera:
     def open(self) -> bool:
         """Open camera device and start background capture thread."""
         try:
-            self.cap = cv2.VideoCapture(self.camera_index)
+            self.cap = self._open_capture()
             if not self.cap.isOpened():
                 logger.error(f"Failed to open camera {self.camera_index}")
                 return False
@@ -97,7 +102,10 @@ class Camera:
             )
             self._capture_thread.start()
 
-            logger.info(f"Camera {self.camera_index} opened: {self.width}x{self.height} @ {self.target_fps}fps")
+            logger.info(
+                f"Camera {self.camera_index} opened via {self.backend_used}: "
+                f"{self.width}x{self.height} @ {self.target_fps}fps, mirror={self.mirror}"
+            )
             return True
 
         except Exception as e:
@@ -123,6 +131,9 @@ class Camera:
 
             # Capture timestamp as early as possible
             timestamp = time.time()
+
+            if self.mirror:
+                frame = cv2.flip(frame, 1)
 
             # Convert to RGB once in the thread
             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -159,6 +170,21 @@ class Camera:
                 return False, None
             # Return a copy to prevent race conditions
             return True, self._current_frame_rgb.copy()
+
+    def _open_capture(self) -> cv2.VideoCapture:
+        """Open the capture device with a platform-appropriate backend."""
+        backend = (self.backend or 'auto').lower()
+        if backend in ('auto', 'avfoundation') and platform.system() == 'Darwin':
+            cap = cv2.VideoCapture(self.camera_index, cv2.CAP_AVFOUNDATION)
+            if cap.isOpened():
+                self.backend_used = 'avfoundation'
+                return cap
+            cap.release()
+            if backend == 'avfoundation':
+                return cap
+
+        self.backend_used = 'default'
+        return cv2.VideoCapture(self.camera_index)
 
     def read_raw(self) -> Tuple[bool, Optional[np.ndarray]]:
         """
@@ -200,6 +226,10 @@ class Camera:
         """Get actual measured FPS."""
         return self._actual_fps
 
+    def get_backend_info(self) -> str:
+        """Return a compact description of the active camera backend."""
+        return f"{self.backend_used}, mirror={self.mirror}"
+
     def is_available(self) -> bool:
         """Check if a new frame is available since last read."""
         with self._lock:
@@ -210,15 +240,14 @@ class Camera:
         self.is_opened = False
         self.is_running = False
 
-        if self.cap is not None:
-            self.cap.release()
-            self.cap = None
-
-        # Signal thread to stop and wait briefly
         self._stop_event.set()
         if self._capture_thread is not None and self._capture_thread.is_alive():
             self._capture_thread.join(timeout=2.0)
         self._capture_thread = None
+
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
 
         logger.info("Camera released")
 

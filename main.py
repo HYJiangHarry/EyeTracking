@@ -20,9 +20,8 @@ from PyQt5.QtWidgets import (
     QGroupBox, QStatusBar, QProgressBar, QTextEdit, QDialog, QSizePolicy,
     QCheckBox, QFrame, QScrollArea
 )
-from PyQt5.QtCore import QTimer, Qt
-from PyQt5.QtGui import QImage, QPixmap, QFont, QPainter, QPen, QColor, QBrush, QKeySequence
-from PyQt5.QtWidgets import QShortcut
+from PyQt5.QtCore import QTimer, Qt, QRect
+from PyQt5.QtGui import QImage, QPixmap, QFont, QPainter, QPen, QColor, QBrush
 
 from eye_tracking.camera import Camera
 from eye_tracking.detector import FaceDetector
@@ -33,6 +32,9 @@ from eye_tracking.heatmap_generator import HeatmapGenerator
 from config import (
     OUTPUT_DIR,
     TARGET_FPS, CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_BUFF_SIZE,
+    CAMERA_BACKEND, CAMERA_MIRROR,
+    CALIBRATION_VALIDATION_WARN_ERROR,
+    VALIDATION_POINTS, VALIDATION_DURATION, VALIDATION_MIN_SAMPLES,
     GAZE_INDICATOR_HISTORY_DOTS, GAZE_CONFIDENCE_THRESHOLD,
     DISPLAY_MAX_W, DISPLAY_MAX_H,
 )
@@ -56,12 +58,15 @@ class EyeTrackingWindow(QMainWindow):
         self.current_image_path = None
         self.current_image = None
         self.current_image_size = None
+        self.image_display_rect = QRect()
 
         # Application state
         self.is_recording = False
         self.is_calibrating = False
+        self.is_validating = False
         self.is_fullscreen = False
         self.show_gaze = False
+        self.show_gaze_before_calibration = False
         self.show_landmarks = True
         self.show_heatmap_overlay = False
 
@@ -85,6 +90,12 @@ class EyeTrackingWindow(QMainWindow):
 
         # Recording stats for logging
         self.recording_stats = None
+        self.validation_points = VALIDATION_POINTS
+        self.validation_index = 0
+        self.validation_start_time = 0.0
+        self.validation_samples = []
+        self.validation_results = []
+        self.pending_calibration_error = None
 
         # Initialize modules
         self.init_modules()
@@ -100,7 +111,9 @@ class EyeTrackingWindow(QMainWindow):
             width=CAMERA_WIDTH,
             height=CAMERA_HEIGHT,
             buffer_size=CAMERA_BUFF_SIZE,
-            target_fps=TARGET_FPS
+            target_fps=TARGET_FPS,
+            backend=CAMERA_BACKEND,
+            mirror=CAMERA_MIRROR
         )
         self.detector = FaceDetector()
         self.gaze_estimator = GazeEstimator(
@@ -244,7 +257,8 @@ class EyeTrackingWindow(QMainWindow):
         right_layout.addWidget(cal_group)
 
         self.combo_calibration = QComboBox()
-        self.combo_calibration.addItems(['5-point', '9-point'])
+        self.combo_calibration.addItems(['5-point', '9-point', '13-point'])
+        self.combo_calibration.setCurrentIndex(2)
         cal_layout.addWidget(QLabel('Calibration Type:'))
         cal_layout.addWidget(self.combo_calibration)
 
@@ -259,6 +273,25 @@ class EyeTrackingWindow(QMainWindow):
         self.btn_cancel_calibration.setEnabled(False)
         self.btn_cancel_calibration.setStyleSheet(self._btn_style_danger())
         cal_layout.addWidget(self.btn_cancel_calibration)
+
+        manual_cal_layout = QHBoxLayout()
+        self.btn_accept_calibration_point = QPushButton('Accept Point')
+        self.btn_accept_calibration_point.clicked.connect(self.accept_calibration_point)
+        self.btn_accept_calibration_point.setEnabled(False)
+        self.btn_accept_calibration_point.setStyleSheet(self._btn_style())
+        manual_cal_layout.addWidget(self.btn_accept_calibration_point)
+
+        self.btn_retake_calibration_point = QPushButton('Restart Point')
+        self.btn_retake_calibration_point.clicked.connect(self.retake_calibration_point)
+        self.btn_retake_calibration_point.setEnabled(False)
+        self.btn_retake_calibration_point.setStyleSheet(self._btn_style())
+        manual_cal_layout.addWidget(self.btn_retake_calibration_point)
+        cal_layout.addLayout(manual_cal_layout)
+
+        self.calibration_diag_label = QLabel('Calibration: idle')
+        self.calibration_diag_label.setWordWrap(True)
+        self.calibration_diag_label.setStyleSheet('color: #f1c40f; font-size: 10px;')
+        cal_layout.addWidget(self.calibration_diag_label)
 
         # Recording controls
         rec_group = QGroupBox('⏺ Recording')
@@ -345,7 +378,10 @@ class EyeTrackingWindow(QMainWindow):
         right_layout.addStretch()
 
         self.log('Application initialized.')
-        self.log(f'Camera target: {CAMERA_WIDTH}x{CAMERA_HEIGHT} @ {TARGET_FPS}fps')
+        self.log(
+            f'Camera target: {CAMERA_WIDTH}x{CAMERA_HEIGHT} @ {TARGET_FPS}fps '
+            f'backend={CAMERA_BACKEND} mirror={CAMERA_MIRROR}'
+        )
 
     def _btn_style(self) -> str:
         return '''
@@ -441,6 +477,11 @@ class EyeTrackingWindow(QMainWindow):
         if not self.camera.is_opened:
             if not self.camera.open():
                 self.log('Warning: Could not open camera')
+            else:
+                self.log(
+                    f'Camera opened: {self.camera.width}x{self.camera.height} '
+                    f'@ {self.camera.target_fps}fps ({self.camera.get_backend_info()})'
+                )
 
     # =====================
     # Image display
@@ -452,41 +493,83 @@ class EyeTrackingWindow(QMainWindow):
             return
 
         try:
-            h, w = image.shape[:2]
-            c = image.shape[2] if len(image.shape) == 3 else 1
-
-            if c == 1:
-                bytes_per_line = w
-                q_image = QImage(image.data, w, h, bytes_per_line, QImage.Format_Grayscale8)
-            elif c == 3:
-                if isinstance(image, np.ndarray) and image.dtype != np.uint8:
-                    image = image.astype(np.uint8)
-                if isinstance(image, np.ndarray):
-                    image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-                else:
-                    image_rgb = image
-                h, w = image_rgb.shape[:2]
-                bytes_per_line = w * 3
-                q_image = QImage(image_rgb.data, w, h, bytes_per_line, QImage.Format_RGB888)
-            elif c == 4:
-                if isinstance(image, np.ndarray):
-                    image_bgr = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
-                    image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
-                else:
-                    image_rgb = image
-                h, w = image_rgb.shape[:2]
-                bytes_per_line = w * 3
-                q_image = QImage(image_rgb.data, w, h, bytes_per_line, QImage.Format_RGB888)
-            else:
+            image_rgb = self._to_rgb_image(image)
+            if image_rgb is None:
                 return
 
-            pixmap = QPixmap.fromImage(q_image)
-            if w > DISPLAY_MAX_W or h > DISPLAY_MAX_H:
-                pixmap = pixmap.scaled(DISPLAY_MAX_W, DISPLAY_MAX_H, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            label.setPixmap(pixmap)
+            if label is self.image_label:
+                pixmap, rect = self._create_image_canvas(image_rgb)
+                self.image_display_rect = rect
+                label.setPixmap(pixmap)
+            else:
+                h, w = image_rgb.shape[:2]
+                q_image = QImage(image_rgb.data, w, h, w * 3, QImage.Format_RGB888)
+                pixmap = QPixmap.fromImage(q_image)
+                if w > DISPLAY_MAX_W or h > DISPLAY_MAX_H:
+                    pixmap = pixmap.scaled(DISPLAY_MAX_W, DISPLAY_MAX_H, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                label.setPixmap(pixmap)
 
         except Exception as e:
             self.log(f'Display error: {e}')
+
+    def _to_rgb_image(self, image):
+        """Convert OpenCV/PyQt image input to contiguous RGB ndarray."""
+        if image is None or image.size == 0:
+            return None
+        if isinstance(image, np.ndarray) and image.dtype != np.uint8:
+            image = image.astype(np.uint8)
+        if len(image.shape) == 2:
+            image_rgb = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+        elif len(image.shape) == 3 and image.shape[2] == 3:
+            image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        elif len(image.shape) == 3 and image.shape[2] == 4:
+            image_rgb = cv2.cvtColor(image, cv2.COLOR_BGRA2RGB)
+        else:
+            return None
+        return np.ascontiguousarray(image_rgb)
+
+    def _image_canvas_size(self, image_w: int, image_h: int):
+        """Return the visible canvas size used for the main image label."""
+        label_w = max(1, self.image_label.width())
+        label_h = max(1, self.image_label.height())
+        if label_w > 20 and label_h > 20:
+            return label_w, label_h
+
+        scale = min(DISPLAY_MAX_W / max(image_w, 1), DISPLAY_MAX_H / max(image_h, 1), 1.0)
+        return max(1, int(image_w * scale)), max(1, int(image_h * scale))
+
+    @staticmethod
+    def _fit_rect(image_w: int, image_h: int, canvas_w: int, canvas_h: int) -> QRect:
+        """Compute the exact displayed image rectangle inside a canvas."""
+        scale = min(canvas_w / max(image_w, 1), canvas_h / max(image_h, 1))
+        display_w = max(1, int(round(image_w * scale)))
+        display_h = max(1, int(round(image_h * scale)))
+        x = max(0, (canvas_w - display_w) // 2)
+        y = max(0, (canvas_h - display_h) // 2)
+        return QRect(x, y, display_w, display_h)
+
+    def _create_image_canvas(self, image_rgb):
+        """Render the main image on an explicit canvas and return its image rect."""
+        h, w = image_rgb.shape[:2]
+        q_image = QImage(image_rgb.data, w, h, w * 3, QImage.Format_RGB888)
+        source = QPixmap.fromImage(q_image)
+        canvas_w, canvas_h = self._image_canvas_size(w, h)
+        rect = self._fit_rect(w, h, canvas_w, canvas_h)
+
+        canvas = QPixmap(canvas_w, canvas_h)
+        canvas.fill(QColor(0, 0, 0))
+        painter = QPainter(canvas)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        painter.drawPixmap(rect, source)
+        painter.end()
+        return canvas, rect
+
+    @staticmethod
+    def _map_normalized_to_display(x: float, y: float, rect: QRect):
+        """Map normalized image coordinates to displayed canvas coordinates."""
+        px = rect.x() + float(np.clip(x, 0.0, 1.0)) * rect.width()
+        py = rect.y() + float(np.clip(y, 0.0, 1.0)) * rect.height()
+        return px, py
 
     def display_image_with_overlay(self, image):
         """
@@ -501,38 +584,30 @@ class EyeTrackingWindow(QMainWindow):
         try:
             if self.is_calibrating:
                 h, w = image.shape[:2]
-                image = np.full((h, w, 3), 128, dtype=np.uint8)
-
-            if len(image.shape) == 3 and image.shape[2] == 3:
-                image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-            elif len(image.shape) == 2:
-                image_rgb = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
-            elif len(image.shape) == 3 and image.shape[2] == 4:
-                image_rgb = cv2.cvtColor(image, cv2.COLOR_BGRA2RGB)
+                image_rgb = np.full((h, w, 3), 128, dtype=np.uint8)
             else:
+                image_rgb = self._to_rgb_image(image)
+            if image_rgb is None:
                 return
 
-            h, w = image_rgb.shape[:2]
-            bytes_per_line = w * 3
-            q_image = QImage(image_rgb.data, w, h, bytes_per_line, QImage.Format_RGB888)
+            pixmap, image_rect = self._create_image_canvas(image_rgb)
+            self.image_display_rect = image_rect
 
             # Use QPainter for overlay drawing (high quality, antialiased)
-            painter = QPainter(q_image)
+            painter = QPainter(pixmap)
             painter.setRenderHint(QPainter.Antialiasing, True)
             painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
 
-            img_w = q_image.width()
-            img_h = q_image.height()
+            draw_gaze = self.show_gaze and not self.is_calibrating
 
             # --- Draw gaze trail ---
-            if self.show_gaze and self.gaze_history:
+            if draw_gaze and self.gaze_history:
                 pen = QPen(QColor(0, 150, 255, 100), 2)
                 painter.setPen(pen)
                 brush = QBrush(QColor(0, 150, 255, 60))
 
                 for i, (gx, gy) in enumerate(self.gaze_history):
-                    px = gx * img_w
-                    py = gy * img_h
+                    px, py = self._map_normalized_to_display(gx, gy, image_rect)
                     alpha = (i + 1) / len(self.gaze_history)
                     radius = max(3, int(8 * alpha))
 
@@ -544,15 +619,17 @@ class EyeTrackingWindow(QMainWindow):
 
                     # Connect consecutive dots
                     if i > 0:
-                        prev_px = self.gaze_history[i - 1][0] * img_w
-                        prev_py = self.gaze_history[i - 1][1] * img_h
+                        prev_px, prev_py = self._map_normalized_to_display(
+                            self.gaze_history[i - 1][0], self.gaze_history[i - 1][1], image_rect
+                        )
                         painter.setPen(QPen(color, 1))
                         painter.drawLine(int(prev_px), int(prev_py), int(px), int(py))
 
             # --- Draw current gaze point ---
-            if self.show_gaze and self.last_gaze_point:
-                gx = self.last_gaze_point.x * img_w
-                gy = self.last_gaze_point.y * img_h
+            if draw_gaze and self.last_gaze_point:
+                gx, gy = self._map_normalized_to_display(
+                    self.last_gaze_point.x, self.last_gaze_point.y, image_rect
+                )
                 confidence = self.last_gaze_point.confidence
 
                 # Outer glow ring (confidence-based)
@@ -578,15 +655,21 @@ class EyeTrackingWindow(QMainWindow):
                 painter.setBrush(QBrush(dot_color))
                 painter.drawEllipse(int(gx - 5), int(gy - 5), 10, 10)
 
-            # --- Draw calibration points during calibration ---
-            if self.is_calibrating and self.calibration:
-                point_pos = self.calibration.get_current_point_position()
+            # --- Draw calibration / validation points ---
+            if (self.is_calibrating and self.calibration) or self.is_validating:
+                point_pos = None
+                if self.is_calibrating and self.calibration:
+                    point_pos = self.calibration.get_current_point_position()
+                elif self.is_validating and self.validation_index < len(self.validation_points):
+                    point_pos = self.validation_points[self.validation_index]
                 if point_pos:
-                    px = point_pos[0] * img_w
-                    py = point_pos[1] * img_h
+                    px, py = self._map_normalized_to_display(point_pos[0], point_pos[1], image_rect)
 
                     # Animated pulse ring
-                    elapsed = time.time() - self.calibration.point_start_time
+                    if self.is_validating:
+                        elapsed = time.time() - self.validation_start_time
+                    else:
+                        elapsed = time.time() - self.calibration.point_start_time
                     pulse = abs(np.sin(elapsed * 4)) * 10
                     ring_radius = 20 + int(pulse)
 
@@ -604,22 +687,28 @@ class EyeTrackingWindow(QMainWindow):
                     font = painter.font()
                     font.setPointSize(14)
                     painter.setFont(font)
-                    current_idx = self.calibration.current_point_index + 1
-                    total = len(self.calibration.points)
-                    sample_count = self.calibration.points[self.calibration.current_point_index].sample_count
-                    painter.drawText(10, 30, f'Calibrating: {current_idx}/{total}  (samples: {sample_count})')
-                    painter.drawText(10, 55, 'Press Space to confirm')
+                    if self.is_calibrating:
+                        current_idx = self.calibration.current_point_index + 1
+                        total = len(self.calibration.points)
+                        sample_count = self.calibration.points[self.calibration.current_point_index].sample_count
+                        target_samples = self.calibration.target_samples
+                        label = 'Auto calibration'
+                        help_text = 'Keep looking at the dot'
+                    else:
+                        current_idx = self.validation_index + 1
+                        total = len(self.validation_points)
+                        sample_count = len(self.validation_samples)
+                        target_samples = VALIDATION_MIN_SAMPLES
+                        label = 'Validation'
+                        help_text = 'Keep looking at the validation dot'
+                    painter.drawText(
+                        10, 30,
+                        f'{label}: {current_idx}/{total}  '
+                        f'(samples: {sample_count}/{target_samples})'
+                    )
+                    painter.drawText(10, 55, help_text)
 
             painter.end()
-
-            # Scale and display
-            if w > DISPLAY_MAX_W or h > DISPLAY_MAX_H:
-                pixmap = QPixmap.fromImage(q_image).scaled(
-                    DISPLAY_MAX_W, DISPLAY_MAX_H, Qt.KeepAspectRatio, Qt.SmoothTransformation
-                )
-            else:
-                pixmap = QPixmap.fromImage(q_image)
-
             self.image_label.setPixmap(pixmap)
 
         except Exception as e:
@@ -629,25 +718,17 @@ class EyeTrackingWindow(QMainWindow):
     # Calibration
     # =====================
 
-    def _confirm_calibration_point(self):
-        """Handle user confirmation of current calibration point."""
-        old_idx = self.calibration.current_point_index
-        advanced = self.calibration.confirm_point()
-
-        if advanced:
-            self.log(f'Calibration point {old_idx + 1} confirmed')
-            if not self.calibration.is_completed() and not self.calibration.is_failed():
-                self.gaze_estimator.reset()
-        elif self.calibration.is_completed():
+    def _handle_calibration_advance(self, old_idx: int):
+        """Finalize calibration or prepare the estimator for the next auto point."""
+        if self.calibration.is_completed():
             pass
         elif self.calibration.is_failed():
             self.log('Calibration computation failed — not enough valid points')
             self.finish_calibration(False)
             return
         else:
-            count = self.calibration.points[old_idx].sample_count
-            self.log(f'Not enough samples yet ({count}/{self.calibration.min_samples}) — keep looking at the dot')
-            return
+            self.log(f'Calibration point {old_idx + 1} captured')
+            self.gaze_estimator.reset()
 
         # Update progress bar
         progress = self.calibration.get_progress()
@@ -658,19 +739,134 @@ class EyeTrackingWindow(QMainWindow):
             if matrix is not None:
                 self.gaze_estimator.set_calibration_matrix(matrix)
                 self.gaze_estimator.reset()
+                if isinstance(matrix, dict):
+                    model_label = matrix.get('type', 'unknown')
+                    self.log(
+                        f'Calibration model: {model_label} degree={matrix.get("degree", "?")} '
+                        f'rms={matrix.get("rms_error", float("nan")):.4f} '
+                        f'points={len(matrix.get("raw_points", []))}'
+                    )
+                    point_errors = matrix.get('point_errors')
+                    if point_errors is not None:
+                        err_text = ', '.join(f'{float(e):.3f}' for e in point_errors)
+                        self.log(f'Calibration point residuals: [{err_text}]')
+                    self._log_direction_diagnostics(matrix)
+                self._log_calibration_quality()
 
                 cal_data = self.calibration.get_all_samples()
                 with np.errstate(all='ignore'):
-                    cal_error = self.gaze_estimator.get_calibration_error(
-                        cal_data,
-                        calibration_type=self.calibration.calibration_type
-                    )
+                    if isinstance(matrix, dict) and matrix.get('type') == 'feature_ridge':
+                        cal_error = float(matrix.get('rms_error', 0.0))
+                    else:
+                        cal_error = self.gaze_estimator.get_calibration_error(
+                            cal_data,
+                            calibration_type=self.calibration.calibration_type
+                        )
 
                 if cal_error != cal_error:  # NaN check
                     cal_error = 0.05
-                self.finish_calibration(True, cal_error)
+                self.start_validation(cal_error)
             else:
                 self.finish_calibration(False)
+
+    def _log_direction_diagnostics(self, matrix):
+        """Log coarse direction checks that can reveal mirrored camera input."""
+        if not isinstance(matrix, dict):
+            return
+        raw_points = matrix.get('raw_points')
+        target_points = matrix.get('target_points')
+        if raw_points is None or target_points is None:
+            return
+        raw = np.asarray(raw_points, dtype=np.float64)
+        target = np.asarray(target_points, dtype=np.float64)
+        if raw.ndim != 2 or target.ndim != 2 or len(raw) < 3:
+            return
+        corr_x = np.corrcoef(raw[:, 0], target[:, 0])[0, 1]
+        corr_y = np.corrcoef(raw[:, 1], target[:, 1])[0, 1]
+        if np.isfinite(corr_x) and corr_x < 0:
+            self.log('Direction warning: raw_x is negatively correlated with target_x; check CAMERA_MIRROR.')
+        if np.isfinite(corr_y) and corr_y < 0:
+            self.log('Direction warning: raw_y is negatively correlated with target_y; check camera orientation.')
+        if np.isfinite(corr_x) and np.isfinite(corr_y):
+            self.log(f'Direction diagnostic: corr_x={corr_x:.2f}, corr_y={corr_y:.2f}')
+
+    def _log_calibration_quality(self):
+        """Log per-point sample quality so bad calibration rounds are diagnosable."""
+        if not self.calibration:
+            return
+        report = self.calibration.get_calibration_quality_report()
+        self.log(
+            f'Calibration quality: {report["overall_quality"]} '
+            f'({report["points_completed"]}/{report["total_points"]} good points)'
+        )
+        for item in report['per_point']:
+            spread = item['spread']
+            spread_text = 'inf' if not np.isfinite(spread) else f'{spread:.3f}'
+            mean = item['mean_position']
+            mean_text = '--' if mean is None else f'({mean[0]:.3f},{mean[1]:.3f})'
+            self.log(
+                f'  point {item["index"] + 1}: {item["quality"]}, '
+                f'samples={item["sample_count"]}, conf={item["avg_confidence"]:.2f}, '
+                f'spread={spread_text}, mean={mean_text}'
+            )
+
+    def start_validation(self, calibration_error: float):
+        """Start a short post-calibration validation pass."""
+        self.pending_calibration_error = calibration_error
+        self.is_calibrating = False
+        self.is_validating = True
+        self.btn_accept_calibration_point.setEnabled(False)
+        self.btn_retake_calibration_point.setEnabled(False)
+        self.validation_index = 0
+        self.validation_start_time = time.time()
+        self.validation_samples = []
+        self.validation_results = []
+        self.status_bar.showMessage('Validation started — keep looking at each dot')
+        self.log('Post-calibration validation started')
+        self.display_image_with_overlay(self.current_image)
+
+    def _handle_validation_sample(self, gaze_point: GazePoint):
+        if not self.is_validating or self.validation_index >= len(self.validation_points):
+            return
+        elapsed = time.time() - self.validation_start_time
+        if elapsed < 0.4:
+            return
+        if gaze_point.confidence < 0.2 or not gaze_point.stable:
+            return
+        self.validation_samples.append((gaze_point.record_x, gaze_point.record_y))
+        if elapsed < VALIDATION_DURATION and len(self.validation_samples) < VALIDATION_MIN_SAMPLES:
+            return
+
+        target = self.validation_points[self.validation_index]
+        if self.validation_samples:
+            arr = np.array(self.validation_samples, dtype=np.float64)
+            pred = np.median(arr, axis=0)
+            error = float(np.linalg.norm(pred - np.array(target, dtype=np.float64)))
+            self.validation_results.append({
+                'target': target,
+                'prediction': (float(pred[0]), float(pred[1])),
+                'error': error,
+                'samples': len(self.validation_samples),
+            })
+            self.log(
+                f'Validation point {self.validation_index + 1}: '
+                f'error={error:.4f}, pred=({pred[0]:.3f},{pred[1]:.3f}), '
+                f'target=({target[0]:.3f},{target[1]:.3f})'
+            )
+
+        self.validation_index += 1
+        self.validation_samples = []
+        self.validation_start_time = time.time()
+        if self.validation_index >= len(self.validation_points):
+            self.finish_validation()
+
+    def finish_validation(self):
+        self.is_validating = False
+        errors = [r['error'] for r in self.validation_results]
+        mean_error = float(np.mean(errors)) if errors else float('inf')
+        max_error = float(np.max(errors)) if errors else float('inf')
+        self.log(f'Validation complete: mean={mean_error:.4f}, max={max_error:.4f}')
+        self.finish_calibration(True, self.pending_calibration_error, mean_error, max_error)
 
     def start_calibration(self):
         """Start calibration process."""
@@ -678,16 +874,31 @@ class EyeTrackingWindow(QMainWindow):
             QMessageBox.warning(self, 'Warning', 'Please load an image first')
             return
 
-        cal_type = self.combo_calibration.currentText()[0]
+        QMessageBox.information(
+            self,
+            'Calibration Setup',
+            'Before calibration:\n\n'
+            '1. Keep your eyes about 50-70cm from the Mac webcam.\n'
+            '2. Keep your face centered in the webcam preview.\n'
+            '3. Use soft front lighting and avoid backlight/reflections.\n'
+            '4. Keep your head still; move only your eyes to each dot.\n'
+            '5. Look at the center of each dot, not at the gaze indicator.'
+        )
+
+        cal_type = self.combo_calibration.currentText().split('-')[0]
         self.calibration = CalibrationSystem(calibration_type=cal_type)
         self.gaze_estimator.set_calibration_matrix(None)
         self.gaze_estimator.reset()
         self.calibration.start()
         self.is_calibrating = True
+        self.is_validating = False
 
-        # Space shortcut for confirming calibration points
-        self.calibration_shortcut = QShortcut(QKeySequence(Qt.Key_Space), self)
-        self.calibration_shortcut.activated.connect(self._confirm_calibration_point)
+        self.show_gaze_before_calibration = self.show_gaze
+        self.show_gaze = False
+        self.gaze_history.clear()
+        self.detector.clear_gaze_trail()
+        self.cb_show_gaze.setChecked(False)
+        self.cb_show_gaze.setEnabled(False)
 
         self.ensure_camera_open()
         self.image_label.setStyleSheet(self._image_label_style('#808080'))
@@ -699,26 +910,32 @@ class EyeTrackingWindow(QMainWindow):
 
         self.btn_start_calibration.setEnabled(False)
         self.btn_cancel_calibration.setEnabled(True)
+        self.btn_accept_calibration_point.setEnabled(True)
+        self.btn_retake_calibration_point.setEnabled(True)
         self.btn_start_recording.setEnabled(False)
         self.btn_fullscreen.setEnabled(False)
-        self.status_bar.showMessage('Calibration started — keep your face visible, look at the red dot, press Space to confirm')
-        self.log('Calibration started — ensure face is visible in webcam preview')
+        self.status_bar.showMessage('Auto calibration started — keep your face visible and look at each dot')
+        self.log('Auto calibration started — gaze point hidden during calibration')
+        self._update_calibration_diagnostics()
 
     def cancel_calibration(self):
         """Cancel current calibration process."""
-        if hasattr(self, 'calibration_shortcut'):
-            self.calibration_shortcut.setEnabled(False)
-            del self.calibration_shortcut
         self.calibration.reset()
         self.gaze_estimator.set_calibration_matrix(None)
         self.is_calibrating = False
+        self.show_gaze = self.show_gaze_before_calibration
+        self.cb_show_gaze.setEnabled(True)
+        self.cb_show_gaze.setChecked(self.show_gaze)
         self.webcam_window.hide()
 
         self.calibration_progress.setVisible(False)
         self.btn_cancel_calibration.setEnabled(False)
+        self.btn_accept_calibration_point.setEnabled(False)
+        self.btn_retake_calibration_point.setEnabled(False)
         self.btn_start_calibration.setEnabled(True)
         self.btn_start_recording.setEnabled(True)
         self.btn_fullscreen.setEnabled(True)
+        self.calibration_diag_label.setText('Calibration: cancelled')
 
         self.image_label.setStyleSheet(self._image_label_style())
         if self.current_image is not None:
@@ -727,15 +944,19 @@ class EyeTrackingWindow(QMainWindow):
         self.status_bar.showMessage('Calibration cancelled')
         self.log('Calibration cancelled')
 
-    def finish_calibration(self, success: bool, error: float = None):
+    def finish_calibration(self, success: bool, error: float = None,
+                           validation_mean: float = None, validation_max: float = None):
         """Finish calibration process and update UI."""
-        if hasattr(self, 'calibration_shortcut'):
-            self.calibration_shortcut.setEnabled(False)
-            del self.calibration_shortcut
         self.is_calibrating = False
+        self.is_validating = False
+        self.show_gaze = self.show_gaze_before_calibration
+        self.cb_show_gaze.setEnabled(True)
+        self.cb_show_gaze.setChecked(self.show_gaze)
         self.webcam_window.hide()
         self.calibration_progress.setVisible(False)
         self.btn_cancel_calibration.setEnabled(False)
+        self.btn_accept_calibration_point.setEnabled(False)
+        self.btn_retake_calibration_point.setEnabled(False)
 
         if success:
             self.btn_start_calibration.setEnabled(True)
@@ -745,10 +966,24 @@ class EyeTrackingWindow(QMainWindow):
             msg = f'Calibration completed!\n\n'
             if error is not None:
                 msg += f'Reprojection error: {error:.4f}\n\n'
+            if validation_mean is not None and validation_max is not None:
+                msg += f'Validation mean error: {validation_mean:.4f}\n'
+                msg += f'Validation max error: {validation_max:.4f}\n\n'
+                if validation_mean > CALIBRATION_VALIDATION_WARN_ERROR:
+                    msg += 'Validation error is high; recalibration is recommended before recording.\n\n'
+                    msg += self._validation_tuning_advice(validation_mean, validation_max) + '\n\n'
             msg += 'System ready for gaze tracking.'
             QMessageBox.information(self, 'Calibration Complete', msg)
-            self.status_bar.showMessage(f'Calibration completed (error: {error:.4f}) — Ready to record')
-            self.log(f'Calibration completed, error: {error:.4f}')
+            status = f'Calibration completed (error: {error:.4f})'
+            if validation_mean is not None:
+                status += f', validation: {validation_mean:.4f}/{validation_max:.4f}'
+                if validation_mean > CALIBRATION_VALIDATION_WARN_ERROR:
+                    status += ' (recalibration recommended)'
+            self.status_bar.showMessage(status + ' — Ready to record')
+            self.log(status)
+            if validation_mean is not None and validation_mean > CALIBRATION_VALIDATION_WARN_ERROR:
+                self.log(self._validation_tuning_advice(validation_mean, validation_max))
+            self.calibration_diag_label.setText(status)
         else:
             self.btn_start_calibration.setEnabled(True)
             self.btn_start_recording.setEnabled(True)
@@ -757,10 +992,83 @@ class EyeTrackingWindow(QMainWindow):
             QMessageBox.warning(self, 'Calibration Failed', 'Calibration quality too poor. Please try again.')
             self.status_bar.showMessage('Calibration failed — please retry')
             self.log('Calibration FAILED — quality too low')
+            self.calibration_diag_label.setText('Calibration failed — retry with steadier head position')
 
         self.image_label.setStyleSheet(self._image_label_style())
         if self.current_image is not None:
             self.display_image_with_overlay(self.current_image)
+
+    def accept_calibration_point(self):
+        """Manually accept the current calibration point if enough samples exist."""
+        if not self.is_calibrating or not self.calibration:
+            return
+        old_idx = self.calibration.current_point_index
+        diag = self.calibration.get_current_point_diagnostics()
+        if diag.get('sample_count', 0) < diag.get('min_samples', 0):
+            self.log(
+                f'Cannot accept point {old_idx + 1}: '
+                f'{diag.get("sample_count", 0)}/{diag.get("min_samples", 0)} minimum samples'
+            )
+            self._update_calibration_diagnostics()
+            return
+        if self.calibration.accept_current_point():
+            self.log(f'Calibration point {old_idx + 1} manually accepted')
+            self._handle_calibration_advance(old_idx)
+        self._update_calibration_diagnostics()
+
+    def retake_calibration_point(self):
+        """Manually discard and recollect the current calibration point."""
+        if not self.is_calibrating or not self.calibration:
+            return
+        idx = self.calibration.current_point_index
+        if self.calibration.retake_current_point(reason='manual'):
+            self.gaze_estimator.reset()
+            self.log(f'Calibration point {idx + 1} restarted manually')
+        self._update_calibration_diagnostics()
+
+    def _update_calibration_diagnostics(self):
+        """Refresh the visible calibration diagnostic label."""
+        if not self.calibration:
+            self.calibration_diag_label.setText('Calibration: idle')
+            return
+        diag = self.calibration.get_current_point_diagnostics()
+        if not diag.get('running'):
+            self.calibration_diag_label.setText(f'Calibration: {diag.get("reason", "idle")}')
+            return
+
+        spread = diag.get('spread', float('inf'))
+        spread_text = 'inf' if not np.isfinite(spread) else f'{spread:.3f}'
+        text = (
+            f'Point {diag["point_index"] + 1}/{diag["total_points"]} | '
+            f'accepted {diag["sample_count"]}/{diag["target_samples"]} '
+            f'(min {diag["min_samples"]}) | '
+            f'rejected {diag["rejected_samples"]} | '
+            f'conf {diag["avg_confidence"]:.2f} | '
+            f'spread {spread_text} | '
+            f'retakes {diag["retakes"]}/{diag["max_retakes"]} | '
+            f'{diag["reason"]} ({diag["last_sample_status"]})'
+        )
+        self.calibration_diag_label.setText(text)
+
+    def _validation_tuning_advice(self, validation_mean: float, validation_max: float) -> str:
+        """Return concise tuning guidance based on post-calibration error."""
+        worst = None
+        if self.validation_results:
+            worst = max(self.validation_results, key=lambda item: item.get('error', 0.0))
+        advice = (
+            f'Validation is high (mean={validation_mean:.3f}, max={validation_max:.3f}). '
+            'First retry calibration with the same head position, 50-70cm from the webcam, '
+            'face centered, and only eye movement.'
+        )
+        if worst:
+            target = worst.get('target', (0.0, 0.0))
+            pred = worst.get('prediction', (0.0, 0.0))
+            advice += (
+                f' Worst point target=({target[0]:.2f},{target[1]:.2f}), '
+                f'pred=({pred[0]:.2f},{pred[1]:.2f}).'
+            )
+        advice += ' If the point lags, lower output smoothing; if it jumps, increase smoothing.'
+        return advice
 
     # =====================
     # Recording
@@ -913,10 +1221,11 @@ class EyeTrackingWindow(QMainWindow):
             self.last_gaze_point = gaze_point
 
             # --- Update gaze history ---
-            self.gaze_history.append((gaze_point.x, gaze_point.y))
-            max_history = max(GAZE_INDICATOR_HISTORY_DOTS, 50)
-            if len(self.gaze_history) > max_history:
-                self.gaze_history = self.gaze_history[-max_history:]
+            if not self.is_calibrating:
+                self.gaze_history.append((gaze_point.x, gaze_point.y))
+                max_history = max(GAZE_INDICATOR_HISTORY_DOTS, 50)
+                if len(self.gaze_history) > max_history:
+                    self.gaze_history = self.gaze_history[-max_history:]
 
             # --- Detect if gaze is on image ---
             on_image = False
@@ -930,15 +1239,20 @@ class EyeTrackingWindow(QMainWindow):
             # --- Record during recording mode ---
             if self.is_recording:
                 conf = gaze_point.confidence
+                record_on_image = (0 <= gaze_point.record_x <= 1 and 0 <= gaze_point.record_y <= 1)
                 self.data_logger.add_gaze_record(
-                    gaze_point.x, gaze_point.y, on_image, conf
+                    gaze_point.record_x, gaze_point.record_y, record_on_image, conf,
+                    display_x=gaze_point.x, display_y=gaze_point.y,
+                    raw_x=gaze_point.raw_x, raw_y=gaze_point.raw_y,
+                    calibration_x=gaze_point.calibration_x, calibration_y=gaze_point.calibration_y,
+                    stable=gaze_point.stable
                 )
 
                 # Update recording stats
                 self.recording_stats['total'] += 1
                 self.recording_stats['face'] += 1
                 self.recording_stats['conf_sum'] += conf
-                if on_image and conf >= 0.2:
+                if record_on_image and conf >= 0.2:
                     self.recording_stats['valid'] += 1
 
                 # Log stats every 30 frames (~1 second)
@@ -948,20 +1262,35 @@ class EyeTrackingWindow(QMainWindow):
 
             # --- Calibration mode ---
             if self.is_calibrating:
+                old_idx = self.calibration.current_point_index
                 self.calibration.add_sample(
-                    gaze_point.x, gaze_point.y, gaze_point.confidence, gaze_point.stable
+                    gaze_point.calibration_x, gaze_point.calibration_y,
+                    gaze_point.confidence, gaze_point.stable,
+                    feature_vector=gaze_point.feature_vector
                 )
+                self.calibration_progress.setValue(int(self.calibration.get_progress() * 100))
+                if self.calibration.auto_advance_if_ready():
+                    self._handle_calibration_advance(old_idx)
+                elif self.calibration.last_retake_message:
+                    self.log(self.calibration.last_retake_message)
+                    self.calibration.last_retake_message = None
+                if self.is_calibrating:
+                    self._update_calibration_diagnostics()
+
+            if self.is_validating:
+                self._handle_validation_sample(gaze_point)
 
             # --- Update webcam preview ---
             # Draw eye landmarks on webcam feed
             if self.show_landmarks:
-                self.detector.record_gaze_position(
-                    gaze_point.x, gaze_point.y,
-                    (frame_rgb.shape[1], frame_rgb.shape[0])
-                )
+                if not self.is_calibrating:
+                    self.detector.record_gaze_position(
+                        gaze_point.x, gaze_point.y,
+                        (frame_rgb.shape[1], frame_rgb.shape[0])
+                    )
                 debug_frame = self.detector.draw_eye_landmarks(
                     frame_rgb, eye_landmarks,
-                    show_gaze=self.show_gaze,
+                    show_gaze=self.show_gaze and not self.is_calibrating,
                     gaze_point=(gaze_point.x, gaze_point.y),
                     image_size=(frame_rgb.shape[1], frame_rgb.shape[0])
                 )
@@ -972,15 +1301,20 @@ class EyeTrackingWindow(QMainWindow):
             self.display_image(debug_frame_bgr, self.webcam_label)
 
             # --- Update status labels ---
-            self.gaze_label.setText(
-                f'Gaze: ({gaze_point.x:.3f}, {gaze_point.y:.3f})'
-            )
+            if self.is_calibrating:
+                self.gaze_label.setText('Gaze: hidden')
+                self.debug_gaze_label.setText('Raw: hidden')
+            else:
+                self.gaze_label.setText(
+                    f'Gaze: ({gaze_point.x:.3f}, {gaze_point.y:.3f})'
+                )
+                self.debug_gaze_label.setText(
+                    f'Raw: ({gaze_point.raw_x:.3f}, {gaze_point.raw_y:.3f}) '
+                    f'Cal: ({gaze_point.calibration_x:.3f}, {gaze_point.calibration_y:.3f}) '
+                    f'{"stable" if gaze_point.stable else "hold"}'
+                )
             self.confidence_label.setText(
                 f'Conf: {gaze_point.confidence:.2f}'
-            )
-            self.debug_gaze_label.setText(
-                f'Raw: ({gaze_point.raw_x:.3f}, {gaze_point.raw_y:.3f}) '
-                f'{"stable" if gaze_point.stable else "hold"}'
             )
 
             is_blinking = eye_landmarks.is_blinking if hasattr(eye_landmarks, 'is_blinking') else False
@@ -997,8 +1331,9 @@ class EyeTrackingWindow(QMainWindow):
                 point = self.calibration.points[self.calibration.current_point_index]
                 self.log(
                     f'Cal sample {self.calibration.current_point_index + 1}: '
-                    f'{point.sample_count}/{self.calibration.min_samples} | '
+                    f'{point.sample_count}/{self.calibration.target_samples} | '
                     f'raw=({gaze_point.raw_x:.3f},{gaze_point.raw_y:.3f}) '
+                    f'cal=({gaze_point.calibration_x:.3f},{gaze_point.calibration_y:.3f}) '
                     f'filtered=({gaze_point.x:.3f},{gaze_point.y:.3f}) '
                     f'conf={gaze_point.confidence:.2f} '
                     f'{"stable" if gaze_point.stable else "hold"}'
@@ -1121,10 +1456,21 @@ class EyeTrackingWindow(QMainWindow):
 
         self.camera.release()
         self.detector.clear_gaze_trail()
-        self.camera = Camera(camera_index=camera_index)
+        self.camera = Camera(
+            camera_index=camera_index,
+            width=CAMERA_WIDTH,
+            height=CAMERA_HEIGHT,
+            buffer_size=CAMERA_BUFF_SIZE,
+            target_fps=TARGET_FPS,
+            backend=CAMERA_BACKEND,
+            mirror=CAMERA_MIRROR
+        )
 
         if self.camera.open():
-            self.log(f'Switched to camera {camera_index}')
+            self.log(
+                f'Switched to camera {camera_index}: {self.camera.width}x{self.camera.height} '
+                f'@ {self.camera.target_fps}fps ({self.camera.get_backend_info()})'
+            )
         else:
             QMessageBox.warning(self, 'Error', f'Failed to open camera {camera_index}')
             self.log(f'Failed to open camera {camera_index}')

@@ -36,6 +36,13 @@ class GazeRecord:
     on_image: bool
     confidence: float
     frame_id: int = 0
+    display_x: float = 0.5
+    display_y: float = 0.5
+    raw_x: float = 0.5
+    raw_y: float = 0.5
+    calibration_x: float = 0.5
+    calibration_y: float = 0.5
+    stable: bool = True
 
 
 class DataLogger:
@@ -82,7 +89,11 @@ class DataLogger:
         """Stop recording session"""
         self.is_recording = False
 
-    def add_gaze_record(self, gaze_x: float, gaze_y: float, on_image: bool, confidence: float):
+    def add_gaze_record(self, gaze_x: float, gaze_y: float, on_image: bool, confidence: float,
+                        display_x: float = None, display_y: float = None,
+                        raw_x: float = None, raw_y: float = None,
+                        calibration_x: float = None, calibration_y: float = None,
+                        stable: bool = True):
         """
         Add a gaze record
 
@@ -103,7 +114,14 @@ class DataLogger:
             gaze_y=gaze_y,
             on_image=on_image,
             confidence=confidence,
-            frame_id=self.frame_count
+            frame_id=self.frame_count,
+            display_x=gaze_x if display_x is None else display_x,
+            display_y=gaze_y if display_y is None else display_y,
+            raw_x=gaze_x if raw_x is None else raw_x,
+            raw_y=gaze_y if raw_y is None else raw_y,
+            calibration_x=gaze_x if calibration_x is None else calibration_x,
+            calibration_y=gaze_y if calibration_y is None else calibration_y,
+            stable=stable
         )
 
         self.records.append(record)
@@ -150,7 +168,14 @@ class DataLogger:
             'gaze_y': [r.gaze_y for r in self.records],
             'on_image': [r.on_image for r in self.records],
             'confidence': [r.confidence for r in self.records],
-            'frame_id': [r.frame_id for r in self.records]
+            'frame_id': [r.frame_id for r in self.records],
+            'display_x': [r.display_x for r in self.records],
+            'display_y': [r.display_y for r in self.records],
+            'raw_x': [r.raw_x for r in self.records],
+            'raw_y': [r.raw_y for r in self.records],
+            'calibration_x': [r.calibration_x for r in self.records],
+            'calibration_y': [r.calibration_y for r in self.records],
+            'stable': [r.stable for r in self.records]
         }
 
         df = pd.DataFrame(data)
@@ -190,7 +215,14 @@ class DataLogger:
                 'gaze_y': r.gaze_y,
                 'on_image': r.on_image,
                 'confidence': r.confidence,
-                'frame_id': r.frame_id
+                'frame_id': r.frame_id,
+                'display_x': r.display_x,
+                'display_y': r.display_y,
+                'raw_x': r.raw_x,
+                'raw_y': r.raw_y,
+                'calibration_x': r.calibration_x,
+                'calibration_y': r.calibration_y,
+                'stable': r.stable
             }
             for r in self.records
         ]

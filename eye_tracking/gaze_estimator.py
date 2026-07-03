@@ -25,6 +25,12 @@ class GazePoint:
     timestamp: float
     raw_x: float = 0.5
     raw_y: float = 0.5
+    calibration_x: float = 0.5
+    calibration_y: float = 0.5
+    record_x: float = 0.5
+    record_y: float = 0.5
+    feature_vector: Optional[List[float]] = None
+    feature_names: Optional[List[str]] = None
     stable: bool = True
 
 
@@ -195,6 +201,8 @@ class GeometricGazeEstimator(GazeEstimatorBase):
         self.calibration_matrix = None
         self.is_calibrated = False
         self.prev_gaze = (0.5, 0.5)
+        self.prev_output_gaze = (0.5, 0.5)
+        self.output_initialized = False
         self.warmup_frames = 0
         self.prev_left_iris = None
         self.prev_right_iris = None
@@ -211,6 +219,13 @@ class GeometricGazeEstimator(GazeEstimatorBase):
         self.outlier_release_frames = cfg.GAZE_OUTLIER_RELEASE_FRAMES
         self.deadband = cfg.GAZE_DEADBAND
         self.min_confidence = cfg.GAZE_MIN_CONFIDENCE
+        self.raw_range_x = cfg.GAZE_RAW_RANGE_X
+        self.raw_range_y = cfg.GAZE_RAW_RANGE_Y
+        self.output_deadband = cfg.GAZE_OUTPUT_DEADBAND
+        self.output_max_step = cfg.GAZE_OUTPUT_MAX_STEP
+        self.output_smoothing_alpha = cfg.GAZE_OUTPUT_SMOOTHING_ALPHA
+        self.edge_soft_limit = cfg.GAZE_EDGE_SOFT_LIMIT
+        self.calibration_ridge = cfg.GAZE_CALIBRATION_RIDGE
 
         if cfg.KALMAN_ENABLED:
             self.kalman = GazeKalmanFilter(
@@ -226,6 +241,107 @@ class GeometricGazeEstimator(GazeEstimatorBase):
         self.pending_raw_history = deque(maxlen=self.outlier_release_frames)
         self.low_confidence_frames = 0
         self.last_debug = {}
+        self.last_feature_vector: List[float] = []
+        self.feature_names = [
+            'bias',
+            'raw_x', 'raw_y',
+            'left_ratio_x', 'left_ratio_y',
+            'right_ratio_x', 'right_ratio_y',
+            'left_offset_x', 'left_offset_y',
+            'right_offset_x', 'right_offset_y',
+            'avg_offset_x', 'avg_offset_y',
+            'left_ear', 'right_ear',
+            'left_eye_weight', 'right_eye_weight',
+            'inter_eye_diff',
+            'face_center_x', 'face_center_y',
+            'face_width_norm',
+            'nose_offset_x', 'nose_offset_y',
+            'eye_distance_norm',
+            'eye_mid_x', 'eye_mid_y',
+        ]
+
+    @staticmethod
+    def _eye_metrics(iris: Tuple[float, float], eye_points: List[Tuple[float, float]]) -> Optional[Dict[str, float]]:
+        """Return normalized iris position inside one eye contour."""
+        if len(eye_points) < 6:
+            return None
+
+        pts = np.array(eye_points[:6], dtype=np.float64)
+        iris_arr = np.array(iris, dtype=np.float64)
+
+        min_x = float(min(pts[0, 0], pts[3, 0]))
+        max_x = float(max(pts[0, 0], pts[3, 0]))
+        width = max(max_x - min_x, 1.0)
+
+        upper_y = float(np.mean(pts[[1, 2], 1]))
+        lower_y = float(np.mean(pts[[4, 5], 1]))
+        min_y = min(upper_y, lower_y)
+        max_y = max(upper_y, lower_y)
+        height = max(max_y - min_y, 1.0)
+
+        ratio_x = (float(iris_arr[0]) - min_x) / width
+        ratio_y = (float(iris_arr[1]) - min_y) / height
+        ratio_x = float(np.clip(ratio_x, 0.05, 0.95))
+        ratio_y = float(np.clip(ratio_y, 0.08, 0.92))
+
+        center = np.mean(pts, axis=0)
+        iris_distance = float(np.linalg.norm(iris_arr - center))
+        size = max(width, height)
+        in_eye_score = 1.0 - max(0.0, iris_distance - size * 0.1) / max(size * 0.9, 1.0)
+        in_eye_score = float(np.clip(in_eye_score, 0.0, 1.0))
+
+        return {
+            'ratio_x': ratio_x,
+            'ratio_y': ratio_y,
+            'offset_x': ratio_x - 0.5,
+            'offset_y': ratio_y - 0.5,
+            'width': width,
+            'height': height,
+            'in_eye_score': in_eye_score,
+        }
+
+    @staticmethod
+    def _ear_weight(ear: float) -> float:
+        """Weight one eye by openness; partly closed eyes are unreliable."""
+        return float(np.clip((ear - 0.14) / 0.16, 0.0, 1.0))
+
+    def _build_feature_vector(
+            self, eye_landmarks, left: Dict[str, float], right: Dict[str, float],
+            raw_x: float, raw_y: float, avg_offset_x: float, avg_offset_y: float,
+            left_weight: float, right_weight: float, inter_eye_diff: float) -> List[float]:
+        """Build head-pose-aware calibration features for ridge regression."""
+        fw = max(float(self.frame_width), 1.0)
+        fh = max(float(self.frame_height), 1.0)
+        face_width_norm = float(np.clip(eye_landmarks.face_width / fw, 0.0, 1.5))
+
+        left_center = np.mean(np.array(eye_landmarks.left_eye_points[:6], dtype=np.float64), axis=0)
+        right_center = np.mean(np.array(eye_landmarks.right_eye_points[:6], dtype=np.float64), axis=0)
+        eye_mid = (left_center + right_center) / 2.0
+        eye_distance = float(np.linalg.norm(left_center - right_center))
+        scale = max(eye_distance, eye_landmarks.face_width, 1.0)
+        nose = np.array(eye_landmarks.nose_tip, dtype=np.float64)
+        nose_offset = (nose - eye_mid) / scale
+
+        return [
+            1.0,
+            float(raw_x), float(raw_y),
+            float(left['ratio_x']), float(left['ratio_y']),
+            float(right['ratio_x']), float(right['ratio_y']),
+            float(left['offset_x']), float(left['offset_y']),
+            float(right['offset_x']), float(right['offset_y']),
+            float(avg_offset_x), float(avg_offset_y),
+            float(eye_landmarks.left_ear), float(eye_landmarks.right_ear),
+            float(left_weight), float(right_weight),
+            float(inter_eye_diff),
+            float(np.clip(eye_landmarks.face_center[0] / fw, 0.0, 1.0)),
+            float(np.clip(eye_landmarks.face_center[1] / fh, 0.0, 1.0)),
+            face_width_norm,
+            float(np.clip(nose_offset[0], -2.0, 2.0)),
+            float(np.clip(nose_offset[1], -2.0, 2.0)),
+            float(np.clip(eye_distance / fw, 0.0, 1.0)),
+            float(np.clip(eye_mid[0] / fw, 0.0, 1.0)),
+            float(np.clip(eye_mid[1] / fh, 0.0, 1.0)),
+        ]
 
     def estimate(self, eye_landmarks) -> Tuple[float, float, float]:
         left_iris = eye_landmarks.left_iris
@@ -252,74 +368,56 @@ class GeometricGazeEstimator(GazeEstimatorBase):
         self.prev_left_iris = left_iris
         self.prev_right_iris = right_iris
 
-        # Use physical min/max corner coordinates so both eyes share the same ratio direction.
-        left_corner_a = left_eye_points[0]
-        left_corner_b = left_eye_points[3]
-        right_corner_a = right_eye_points[0]
-        right_corner_b = right_eye_points[3]
-        left_min_x = min(left_corner_a[0], left_corner_b[0])
-        left_max_x = max(left_corner_a[0], left_corner_b[0])
-        right_min_x = min(right_corner_a[0], right_corner_b[0])
-        right_max_x = max(right_corner_a[0], right_corner_b[0])
+        left = self._eye_metrics(left_iris, left_eye_points)
+        right = self._eye_metrics(right_iris, right_eye_points)
+        if left is None or right is None:
+            return self.prev_gaze[0], self.prev_gaze[1], 0.0
 
-        left_eye_w = left_max_x - left_min_x
-        right_eye_w = right_max_x - right_min_x
-        left_eye_w = max(left_eye_w, 1.0)
-        right_eye_w = max(right_eye_w, 1.0)
+        left_weight = self._ear_weight(left_ear) * left['in_eye_score']
+        right_weight = self._ear_weight(right_ear) * right['in_eye_score']
+        total_weight = left_weight + right_weight
+        if total_weight < 1e-3:
+            return self.prev_gaze[0], self.prev_gaze[1], 0.0
 
-        # Height: upper lid to lower lid
-        left_eye_h = abs(left_eye_points[1][1] - left_eye_points[4][1])
-        right_eye_h = abs(right_eye_points[1][1] - right_eye_points[4][1])
-        left_eye_h = max(left_eye_h, 1.0)
-        right_eye_h = max(right_eye_h, 1.0)
+        w_left = left_weight / total_weight
+        w_right = right_weight / total_weight
+        avg_offset_x = w_left * left['offset_x'] + w_right * right['offset_x']
+        avg_offset_y = w_left * left['offset_y'] + w_right * right['offset_y']
 
-        # Eye centers
-        left_center_y = (left_eye_points[1][1] + left_eye_points[4][1]) / 2
-        right_center_y = (right_eye_points[1][1] + right_eye_points[4][1]) / 2
+        # Penalize frames where the two eyes disagree; this usually indicates bad landmarks,
+        # blink/occlusion, or a head pose outside the useful webcam range.
+        inter_eye_diff = abs(left['offset_x'] - right['offset_x']) + abs(left['offset_y'] - right['offset_y'])
+        consistency = float(np.exp(-3.0 * inter_eye_diff))
 
-        # Horizontal ratios are centered around 0.5 when the iris is centered in the eye.
-        left_ratio_x = (left_iris[0] - left_min_x) / left_eye_w
-        right_ratio_x = (right_iris[0] - right_min_x) / right_eye_w
-        left_offset_x = left_ratio_x - 0.5
-        right_offset_x = right_ratio_x - 0.5
-
-        # Vertical offset (positive = downward)
-        left_offset_y = (left_iris[1] - left_center_y) / left_eye_h
-        right_offset_y = (right_iris[1] - right_center_y) / right_eye_h
-
-        # Binocular fusion (EAR-weighted)
-        total_ear = left_ear + right_ear + 1e-6
-        w_left = left_ear / total_ear
-        w_right = right_ear / total_ear
-        avg_offset_x = w_left * left_offset_x + w_right * right_offset_x
-        avg_offset_y = w_left * left_offset_y + w_right * right_offset_y
-
-        # Binocular consistency check
-        inter_eye_diff = abs(left_offset_x - right_offset_x) + abs(left_offset_y - right_offset_y)
-        consistency = max(0.0, 1.0 - inter_eye_diff * 1.2)
-
-        # Map offset → screen coordinate
-        raw_gaze_x = 0.5 + avg_offset_x * self.x_gain
-        raw_gaze_y = 0.5 + avg_offset_y * self.y_gain
-
-        raw_gaze_x = np.clip(raw_gaze_x, 0.01, 0.99)
-        raw_gaze_y = np.clip(raw_gaze_y, 0.01, 0.99)
+        # Bounded response avoids amplifying small webcam landmark noise into edge-hugging gaze.
+        raw_gaze_x = 0.5 + self.raw_range_x * np.tanh(avg_offset_x * self.x_gain * 2.0)
+        raw_gaze_y = 0.5 + self.raw_range_y * np.tanh(avg_offset_y * self.y_gain * 2.0)
+        raw_gaze_x, raw_gaze_y = self._soft_bound(raw_gaze_x, raw_gaze_y)
+        feature_vector = self._build_feature_vector(
+            eye_landmarks, left, right, float(raw_gaze_x), float(raw_gaze_y),
+            avg_offset_x, avg_offset_y, left_weight, right_weight, inter_eye_diff
+        )
+        self.last_feature_vector = feature_vector
 
         # --- Combine base confidence with consistency before filtering ---
         base_confidence = eye_landmarks.confidence
-        final_confidence = float(np.clip(base_confidence * consistency, 0.0, 1.0))
+        openness_confidence = min(1.0, total_weight / 1.6)
+        final_confidence = float(np.clip(base_confidence * consistency * openness_confidence, 0.0, 1.0))
 
         filtered_x, filtered_y, stable = self._filter_raw_gaze(
             float(raw_gaze_x), float(raw_gaze_y), final_confidence
         )
-        gaze_x, gaze_y = filtered_x, filtered_y
+        calibration_x, calibration_y = self._clip_unit(filtered_x, filtered_y)
+        gaze_x, gaze_y = calibration_x, calibration_y
 
         self.prev_gaze = (gaze_x, gaze_y)
         self.gaze_history.append((gaze_x, gaze_y))
 
         # --- Apply calibration ---
+        record_x, record_y = gaze_x, gaze_y
         if self.is_calibrated and self.calibration_matrix is not None:
-            gaze_x, gaze_y = self._apply_calibration(gaze_x, gaze_y)
+            record_x, record_y = self._apply_calibration(gaze_x, gaze_y, feature_vector)
+            gaze_x, gaze_y = record_x, record_y
 
         # --- Kalman filtering ---
         if self.kalman is not None and self.kalman.initialized:
@@ -347,15 +445,23 @@ class GeometricGazeEstimator(GazeEstimatorBase):
             timestamp = time.time()
             self.kalman.update(np.array([gaze_x, gaze_y], dtype=np.float64), timestamp)
 
+        gaze_x, gaze_y = self._stabilize_output(gaze_x, gaze_y, final_confidence)
+
         self.last_debug = {
             'raw_x': float(raw_gaze_x),
             'raw_y': float(raw_gaze_y),
+            'calibration_x': float(calibration_x),
+            'calibration_y': float(calibration_y),
             'filtered_x': float(gaze_x),
             'filtered_y': float(gaze_y),
-            'left_ratio_x': float(left_ratio_x),
-            'right_ratio_x': float(right_ratio_x),
-            'left_offset_y': float(left_offset_y),
-            'right_offset_y': float(right_offset_y),
+            'record_x': float(record_x),
+            'record_y': float(record_y),
+            'feature_vector': list(feature_vector),
+            'feature_names': list(self.feature_names),
+            'left_ratio_x': float(left['ratio_x']),
+            'right_ratio_x': float(right['ratio_x']),
+            'left_ratio_y': float(left['ratio_y']),
+            'right_ratio_y': float(right['ratio_y']),
             'inter_eye_diff': float(inter_eye_diff),
             'base_confidence': float(base_confidence),
             'final_confidence': float(final_confidence),
@@ -363,6 +469,47 @@ class GeometricGazeEstimator(GazeEstimatorBase):
         }
 
         return gaze_x, gaze_y, final_confidence
+
+    def _soft_bound(self, gaze_x: float, gaze_y: float) -> Tuple[float, float]:
+        """Keep gaze away from hard 0/1 saturation without discarding edge intent."""
+        margin = float(np.clip(self.edge_soft_limit, 0.0, 0.15))
+        x = float(np.clip(gaze_x, margin, 1.0 - margin))
+        y = float(np.clip(gaze_y, margin, 1.0 - margin))
+        return x, y
+
+    @staticmethod
+    def _clip_unit(gaze_x: float, gaze_y: float) -> Tuple[float, float]:
+        """Clamp normalized coordinates to the full screen/image range."""
+        return float(np.clip(gaze_x, 0.0, 1.0)), float(np.clip(gaze_y, 0.0, 1.0))
+
+    def _stabilize_output(self, gaze_x: float, gaze_y: float, confidence: float) -> Tuple[float, float]:
+        """Final stabilization: deadband, low-pass smoothing, and max-step limiting."""
+        gaze_x, gaze_y = self._soft_bound(gaze_x, gaze_y)
+        current = np.array([gaze_x, gaze_y], dtype=np.float64)
+
+        if not self.output_initialized:
+            self.prev_output_gaze = (float(current[0]), float(current[1]))
+            self.output_initialized = True
+            return self.prev_output_gaze
+
+        prev = np.array(self.prev_output_gaze, dtype=np.float64)
+        delta = current - prev
+        dist = float(np.linalg.norm(delta))
+
+        if dist < self.output_deadband or confidence < self.min_confidence:
+            return self.prev_output_gaze
+
+        if dist > self.output_max_step:
+            current = prev + delta / dist * self.output_max_step
+
+        alpha = self.output_smoothing_alpha
+        if dist > self.output_max_step * 2.0:
+            alpha = min(0.35, alpha + 0.12)
+
+        smoothed = prev * (1.0 - alpha) + current * alpha
+        smoothed = np.array(self._soft_bound(float(smoothed[0]), float(smoothed[1])), dtype=np.float64)
+        self.prev_output_gaze = (float(smoothed[0]), float(smoothed[1]))
+        return self.prev_output_gaze
 
     def _filter_raw_gaze(self, raw_x: float, raw_y: float, confidence: float) -> Tuple[float, float, bool]:
         """Reject obvious spikes, then smooth raw gaze for stationary stability."""
@@ -414,13 +561,33 @@ class GeometricGazeEstimator(GazeEstimatorBase):
         gaze_y = alpha * median_y + (1 - alpha) * self.prev_gaze[1]
         return float(gaze_x), float(gaze_y), True
 
-    def _apply_calibration(self, gaze_x: float, gaze_y: float) -> Tuple[float, float]:
+    def _apply_calibration(
+            self, gaze_x: float, gaze_y: float,
+            feature_vector: Optional[List[float]] = None) -> Tuple[float, float]:
         """Apply polynomial calibration and clamp output to [0, 1]."""
         if self.calibration_matrix is None:
             return gaze_x, gaze_y
 
         try:
             if isinstance(self.calibration_matrix, dict):
+                if self.calibration_matrix.get('type') == 'feature_ridge':
+                    coeff_x = self.calibration_matrix.get('coeff_x')
+                    coeff_y = self.calibration_matrix.get('coeff_y')
+                    feature_mean = self.calibration_matrix.get('feature_mean')
+                    feature_scale = self.calibration_matrix.get('feature_scale')
+                    if (
+                            coeff_x is not None and coeff_y is not None and
+                            feature_vector is not None and feature_mean is not None and
+                            feature_scale is not None):
+                        features = np.array(feature_vector, dtype=np.float64)
+                        mean = np.asarray(feature_mean, dtype=np.float64)
+                        scale = np.asarray(feature_scale, dtype=np.float64)
+                        if features.shape == mean.shape == scale.shape:
+                            normalized = (features - mean) / scale
+                            calibrated_x = float(normalized @ coeff_x)
+                            calibrated_y = float(normalized @ coeff_y)
+                            return self._clip_unit(calibrated_x, calibrated_y)
+
                 if self.calibration_matrix.get('type') == 'poly2d':
                     degree = self.calibration_matrix.get('degree', 1)
                     coeff_x = self.calibration_matrix.get('coeff_x')
@@ -429,22 +596,62 @@ class GeometricGazeEstimator(GazeEstimatorBase):
                         features = self._build_calibration_features(gaze_x, gaze_y, degree)
                         calibrated_x = float(features @ coeff_x)
                         calibrated_y = float(features @ coeff_y)
-                        return np.clip(calibrated_x, 0.0, 1.0), np.clip(calibrated_y, 0.0, 1.0)
+                        calibrated_x, calibrated_y = self._apply_local_residual_correction(
+                            gaze_x, gaze_y, calibrated_x, calibrated_y
+                        )
+                        return self._clip_unit(calibrated_x, calibrated_y)
 
                 poly_x = self.calibration_matrix.get('poly_x')
                 poly_y = self.calibration_matrix.get('poly_y')
                 if poly_x is not None and poly_y is not None:
                     calibrated_x = float(np.polyval(poly_x, gaze_x))
                     calibrated_y = float(np.polyval(poly_y, gaze_y))
-                    return np.clip(calibrated_x, 0.0, 1.0), np.clip(calibrated_y, 0.0, 1.0)
+                    return self._clip_unit(calibrated_x, calibrated_y)
 
             src = np.array([[gaze_x, gaze_y]], dtype=np.float32)
             dst = cv2.perspectiveTransform(src.reshape(1, -1, 2), self.calibration_matrix)
             result_x = float(dst[0][0][0])
             result_y = float(dst[0][0][1])
-            return np.clip(result_x, 0.0, 1.0), np.clip(result_y, 0.0, 1.0)
+            return self._clip_unit(result_x, result_y)
         except Exception:
             return gaze_x, gaze_y
+
+    def _apply_local_residual_correction(
+            self, gaze_x: float, gaze_y: float,
+            calibrated_x: float, calibrated_y: float) -> Tuple[float, float]:
+        """Blend nearby calibration-point residuals after the global polynomial fit."""
+        if not isinstance(self.calibration_matrix, dict):
+            return calibrated_x, calibrated_y
+
+        raw_points = self.calibration_matrix.get('raw_points')
+        residuals = self.calibration_matrix.get('residuals')
+        if raw_points is None or residuals is None:
+            return calibrated_x, calibrated_y
+
+        raw_arr = np.asarray(raw_points, dtype=np.float64)
+        residual_arr = np.asarray(residuals, dtype=np.float64)
+        if raw_arr.ndim != 2 or residual_arr.shape != raw_arr.shape or len(raw_arr) == 0:
+            return calibrated_x, calibrated_y
+
+        point = np.array([gaze_x, gaze_y], dtype=np.float64)
+        distances = np.linalg.norm(raw_arr - point, axis=1)
+        nearest = float(np.min(distances))
+
+        # Exact or near-exact calibration samples should reproduce their target.
+        if nearest < 1e-6:
+            idx = int(np.argmin(distances))
+            return calibrated_x + residual_arr[idx, 0], calibrated_y + residual_arr[idx, 1]
+
+        radius = float(self.calibration_matrix.get('local_radius', 0.22))
+        weights = 1.0 / np.maximum(distances, 1e-4) ** 2
+        weights *= np.exp(-(distances ** 2) / max(2 * radius * radius, 1e-6))
+        weight_sum = float(np.sum(weights))
+        if weight_sum <= 1e-9:
+            return calibrated_x, calibrated_y
+
+        correction = (weights[:, None] * residual_arr).sum(axis=0) / weight_sum
+        influence = 0.35 * float(np.clip((radius - nearest) / radius, 0.0, 1.0))
+        return calibrated_x + correction[0] * influence, calibrated_y + correction[1] * influence
 
     @staticmethod
     def _build_calibration_features(gaze_x: float, gaze_y: float, degree: int) -> np.ndarray:
@@ -494,14 +701,23 @@ class GeometricGazeEstimator(GazeEstimatorBase):
             degree = 2 if num_points >= 6 else 1
 
             design = self._build_calibration_design(dst_arr, degree)
-            coeff_x = np.linalg.lstsq(design, src_arr[:, 0], rcond=None)[0]
-            coeff_y = np.linalg.lstsq(design, src_arr[:, 1], rcond=None)[0]
+            coeff_x = self._solve_ridge(design, src_arr[:, 0])
+            coeff_y = self._solve_ridge(design, src_arr[:, 1])
+            fitted = np.column_stack([design @ coeff_x, design @ coeff_y])
+            residuals = src_arr.astype(np.float64) - fitted
+            point_errors = np.linalg.norm(residuals, axis=1)
 
             self.calibration_matrix = {
                 'type': 'poly2d',
                 'degree': degree,
                 'coeff_x': coeff_x,
                 'coeff_y': coeff_y,
+                'raw_points': dst_arr.astype(np.float64),
+                'target_points': src_arr.astype(np.float64),
+                'residuals': residuals,
+                'point_errors': point_errors.astype(np.float64),
+                'rms_error': float(np.sqrt(np.mean(point_errors ** 2))),
+                'local_radius': 0.28 if num_points <= 5 else 0.22,
             }
             self.is_calibrated = True
 
@@ -513,6 +729,17 @@ class GeometricGazeEstimator(GazeEstimatorBase):
         if degree <= 1:
             return np.column_stack([np.ones_like(x), x, y])
         return np.column_stack([np.ones_like(x), x, y, x * y, x * x, y * y])
+
+    def _solve_ridge(self, design: np.ndarray, target: np.ndarray) -> np.ndarray:
+        """Solve calibration coefficients with light regularization."""
+        reg = np.eye(design.shape[1], dtype=np.float64) * self.calibration_ridge
+        reg[0, 0] = 0.0
+        lhs = design.T @ design + reg
+        rhs = design.T @ target
+        try:
+            return np.linalg.solve(lhs, rhs)
+        except np.linalg.LinAlgError:
+            return np.linalg.lstsq(design, target, rcond=None)[0]
 
     def get_calibration_error(self, calibration_data: Dict[int, List[Tuple[float, float]]],
                                calibration_type: str = '5') -> float:
@@ -552,6 +779,8 @@ class GeometricGazeEstimator(GazeEstimatorBase):
     def reset_smoothing(self):
         """Reset all smoothing and filter state."""
         self.prev_gaze = (0.5, 0.5)
+        self.prev_output_gaze = (0.5, 0.5)
+        self.output_initialized = False
         self.warmup_frames = 0
         self.prev_left_iris = None
         self.prev_right_iris = None
@@ -589,6 +818,12 @@ class GazeEstimator:
             timestamp=time.time(),
             raw_x=debug.get('raw_x', gaze_x),
             raw_y=debug.get('raw_y', gaze_y),
+            calibration_x=debug.get('calibration_x', gaze_x),
+            calibration_y=debug.get('calibration_y', gaze_y),
+            record_x=debug.get('record_x', gaze_x),
+            record_y=debug.get('record_y', gaze_y),
+            feature_vector=debug.get('feature_vector'),
+            feature_names=debug.get('feature_names'),
             stable=debug.get('stable', True)
         )
 

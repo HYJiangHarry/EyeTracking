@@ -45,18 +45,17 @@ class EyeLandmarks:
 class FaceDetector:
     """Face and eye detection using MediaPipe Face Mesh"""
 
-    # Precise eye boundary indices (MediaPipe Face Mesh)
-    LEFT_EYE_INDICES = [33, 159, 158, 133, 153, 144, 362, 381, 385, 388, 387, 263, 466, 373, 380, 374]
-    RIGHT_EYE_INDICES = [263, 386, 385, 362, 373, 374, 33, 246, 161, 160, 159, 158, 157, 173, 133, 153]
+    # Six-point eye contours: [corner, upper lid, upper lid, corner, lower lid, lower lid].
+    # The 33/133 eye uses iris 468-472; the 362/263 eye uses iris 473-477.
+    RIGHT_EYE_INDICES = [33, 160, 158, 133, 153, 144]
+    LEFT_EYE_INDICES = [362, 385, 387, 263, 373, 380]
 
-    # Iris landmark indices. Keep these paired with the eye-boundary groups above:
-    # 33/133 eye uses iris 468-472, 362/263 eye uses iris 473-477.
-    LEFT_IRIS_INDEX = 468
-    RIGHT_IRIS_INDEX = 473
+    RIGHT_IRIS_INDEX = 468
+    LEFT_IRIS_INDEX = 473
 
     # Additional iris boundary points for refined center calculation
-    LEFT_IRIS_BOUNDARY = [469, 470, 471, 472]
-    RIGHT_IRIS_BOUNDARY = [474, 475, 476, 477]
+    RIGHT_IRIS_BOUNDARY = [469, 470, 471, 472]
+    LEFT_IRIS_BOUNDARY = [474, 475, 476, 477]
 
     # Facial feature indices
     NOSE_TIP_INDEX = 1
